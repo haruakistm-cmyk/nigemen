@@ -1,0 +1,8 @@
+# 開発用ファイル（公開しない）
+make_preview*.py
+slice_sheet.py
+server.py
+preview_*.png
+起動.bat
+out_slices/
+逃げメン_公開用/

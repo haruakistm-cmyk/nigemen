@@ -1,0 +1,1124 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>逃げメン</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#e8e2d6; }
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; background:#000; overflow:hidden;
+    font-family:"Noto Serif JP", serif; user-select:none; -webkit-user-select:none; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  #game { display:block; background:#0a0a0f; touch-action:none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1080" height="1920"></canvas></div>
+<script>
+"use strict";
+//============================================================
+// 逃げメン v0.1  — 単一HTML / Canvas / プレースホルダ素材対応
+//   assets/ に正式名のPNGを置くと自動で実画像に差し替わる。
+//============================================================
+
+//---------- 調整パラメータ（要件 §8 未定事項はここで調整） ----------
+const CONFIG = {
+  duration: 60,               // 制限時間(秒)・仮
+  reward: { normal:500, rare:2000, violent:5000 },
+  injuryCost: 1000,           // 負傷1回の治療代(TBD)
+  violentCatchChance: 0.6,    // 凶暴メン タップ成功率
+  rareSpawnChance: 0.10,      // リトライ補充時にレアになる確率
+  rareLifetime: 3.5,          // レアメンの表示秒数
+  maxMen: 6,                  // 通常時の画面内メン上限
+  violentEverySec: 9,         // 凶暴メン出現間隔(秒)
+  fewThreshold: 8,            // これ未満なら「捕獲数が少ない」精算
+};
+
+//---------- Canvasスケーリング ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1080, H = 1920;
+function resize(){
+  const r = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width  = (W*r)+'px';
+  canvas.style.height = (H*r)+'px';
+}
+window.addEventListener('resize', resize); resize();
+
+//---------- 素材ローダ（無ければプレースホルダ） ----------
+// 素材バージョン：差し替えたらここを変える。?v= で確実に最新を取得（キャッシュ対策）。
+const AV = '7';
+// name -> {img, ok}
+const ASSETS = {};
+const ASSET_LIST = [
+  'taru.png','harumaki1.png',
+  'men1.png','men2.png','men3.png','men4.png','men5.png',
+  'bg_title.png','bg_kabukicho.png','bg_office.png',
+  'person1.png','person2.png','person3.png','person4.png','person5.png',
+  'bus.png','taxi.png','crow1.png','crow2.png','crow3.png',
+];
+function loadAssets(){
+  ASSET_LIST.forEach(name=>{
+    const rec = { img:new Image(), ok:false };
+    rec.img.onload = ()=>{ rec.ok = true; };
+    rec.img.onerror = ()=>{ rec.ok = false; };
+    rec.img.src = 'assets/'+name+'?v='+AV;
+    ASSETS[name] = rec;
+  });
+}
+loadAssets();
+
+//---------- BGM（自動再生制限のため最初のタップで開始） ----------
+const BGM = new Audio('assets/bgm.mp4?v='+AV);
+BGM.loop = true; BGM.volume = 0.45; BGM.preload = 'auto';
+let bgmStarted = false, muted = false;
+const MUTE_BTN = { x: W-170, y: 46, w: 124, h: 124 };
+function startBGM(){ if(bgmStarted || muted) return; bgmStarted = true; BGM.play().catch(()=>{ bgmStarted = false; }); }
+function toggleMute(){ muted = !muted; BGM.muted = muted; if(!muted){ bgmStarted=false; startBGM(); } }
+function inMute(p){ return p.x>=MUTE_BTN.x && p.x<=MUTE_BTN.x+MUTE_BTN.w && p.y>=MUTE_BTN.y && p.y<=MUTE_BTN.y+MUTE_BTN.h; }
+function drawMuteButton(){
+  const b=MUTE_BTN, cx=b.x+b.w/2, cy=b.y+b.h/2, r=b.w/2;
+  ctx.save(); ctx.shadowColor='rgba(0,0,0,.5)'; ctx.shadowBlur=10; ctx.shadowOffsetY=3;
+  ctx.fillStyle='rgba(8,7,14,.55)'; ctx.beginPath(); ctx.arc(cx,cy,r,0,6.28); ctx.fill(); ctx.restore();
+  ctx.lineWidth=3; ctx.strokeStyle='rgba(201,162,74,.7)'; ctx.beginPath(); ctx.arc(cx,cy,r,0,6.28); ctx.stroke();
+  ctx.fillStyle = muted ? 'rgba(220,210,190,.4)' : '#e8ddc4';
+  ctx.font=F(58,700); ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('♪', cx, cy+4);
+  if(muted){ ctx.strokeStyle='#c0392b'; ctx.lineWidth=6; ctx.beginPath(); ctx.moveTo(cx-30,cy+30); ctx.lineTo(cx+30,cy-30); ctx.stroke(); }
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+
+// 画像を中央基準で描画。無ければ色付き枠＋ラベルのプレースホルダ。
+function drawSprite(name, cx, cy, w, h, opts={}){
+  const rec = ASSETS[name];
+  ctx.save();
+  if(opts.alpha!=null) ctx.globalAlpha = opts.alpha;
+  if(rec && rec.ok){
+    if(opts.flip){ ctx.translate(cx,cy); ctx.scale(-1,1); ctx.drawImage(rec.img,-w/2,-h/2,w,h); }
+    else ctx.drawImage(rec.img, cx-w/2, cy-h/2, w, h);
+  } else {
+    // プレースホルダ
+    ctx.fillStyle = opts.ph || '#444';
+    roundRect(cx-w/2, cy-h/2, w, h, Math.min(w,h)*0.18); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.font = `${Math.max(18, h*0.16)}px "Noto Serif JP", serif`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(opts.label || name.replace('.png',''), cx, cy);
+  }
+  ctx.restore();
+}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function drawBG(name, fallback){
+  const rec = ASSETS[name];
+  if(rec && rec.ok){ ctx.drawImage(rec.img, 0, 0, W, H); }
+  else { ctx.fillStyle = fallback; ctx.fillRect(0,0,W,H); }
+}
+// 文字を背景から浮かせる影。テキスト描画の前後で on/off する。
+function shadowOn(blur, oy){ ctx.shadowColor='rgba(0,0,0,.92)'; ctx.shadowBlur=blur==null?16:blur; ctx.shadowOffsetX=0; ctx.shadowOffsetY=oy==null?4:oy; }
+function shadowOff(){ ctx.shadowColor='rgba(0,0,0,0)'; ctx.shadowBlur=0; ctx.shadowOffsetY=0; }
+// 明朝・太字フォント
+function F(size, w){ return (w||700)+' '+size+'px "Noto Serif JP", serif'; }
+// 画面周縁を暗く落として中央を引き立てる
+function vignette(strength){
+  const g=ctx.createRadialGradient(W/2,H*0.46,H*0.28,W/2,H*0.5,H*0.80);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(0,0,0,'+(strength==null?0.55:strength)+')');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+}
+// 事務所シーンの調光：薄い暖色で持ち上げ＋下部を締めて文字を読みやすく
+function officeLight(){
+  ctx.fillStyle='rgba(60,52,40,.18)'; ctx.fillRect(0,0,W,H);          // 全体を少し持ち上げ
+  const g=ctx.createLinearGradient(0,H*0.55,0,H);
+  g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(1,'rgba(0,0,0,.45)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);                            // 下部だけ締める
+}
+// タルの立ち絵（右下寄り・後光付きで背景から分離）
+const TARU = { x: W*0.70, y: H*0.46, w: 520, h: 790 };
+function drawTaru(label, alpha){
+  ctx.save();
+  const g=ctx.createRadialGradient(TARU.x,TARU.y-40,40,TARU.x,TARU.y-40,460);
+  g.addColorStop(0,'rgba(70,60,46,.55)'); g.addColorStop(1,'rgba(70,60,46,0)');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H); ctx.restore();
+  drawSprite('taru.png', TARU.x, TARU.y, TARU.w, TARU.h, {ph:'#3a2f25', label, alpha});
+}
+
+//============================================================
+// 入力（タップ座標をCanvas座標へ変換）
+//============================================================
+const taps = [];   // このフレームで処理すべきタップ {x,y}
+function toCanvas(clientX, clientY){
+  const b = canvas.getBoundingClientRect();
+  return { x:(clientX-b.left)/b.width*W, y:(clientY-b.top)/b.height*H };
+}
+function onTap(clientX, clientY){
+  const p = toCanvas(clientX, clientY);
+  if(inMute(p)){ toggleMute(); return; }  // ミュート切替（タップは消費）
+  startBGM();                              // 最初のタップでBGM開始
+  taps.push(p);
+}
+canvas.addEventListener('pointerdown', e=>{ e.preventDefault(); onTap(e.clientX, e.clientY); }, {passive:false});
+
+//============================================================
+// 状態機械
+//============================================================
+const STATE = { TITLE:'title', STORY2:'story2', PHASE25:'phase25',
+  HIDDEN:'hidden', PLAY:'play', RESULT:'result', SETTLE:'settle' };
+let state = STATE.TITLE;
+let tPrev = 0;
+
+// ゲーム集計
+let G = null;
+function newGame(){
+  G = { time: CONFIG.duration, money: 0,
+        caught:{normal:0,rare:0,violent:0}, injuries:0, escaped:0,
+        clock: 18*60 };  // 18:00 から（プレイ中に5:00まで進む）
+}
+
+//============================================================
+// 汎用：ダイアログ表示器
+//============================================================
+let dlg = null; // {lines:[{name,text}], i, onDone, speaker, charImg}
+function startDialog(lines, onDone, opts={}){
+  dlg = { lines, i:0, onDone, opts, t:0, chars:0 };
+}
+function dialogTap(){
+  if(!dlg) return false;
+  const line = dlg.lines[dlg.i];
+  const full = line.text.length;
+  if(dlg.chars < full){ dlg.chars = full; return true; } // 一気に全表示
+  dlg.i++;
+  dlg.chars = 0;
+  if(dlg.i >= dlg.lines.length){ const f = dlg.onDone; dlg = null; if(f) f(); }
+  return true;
+}
+function updateDialog(dt){
+  if(!dlg) return;
+  dlg.chars = Math.min(dlg.lines[dlg.i].text.length, dlg.chars + dt*28);
+}
+// 枠内の話者ポートレート（バストを正方フレームに収める）
+function drawPortrait(asset, x, y, s){
+  ctx.save();
+  ctx.fillStyle='rgba(6,5,12,.92)'; roundRect(x,y,s,s,14); ctx.fill();
+  roundRect(x,y,s,s,14); ctx.clip();
+  const rec=ASSETS[asset];
+  if(rec && rec.ok){
+    const d=s*1.18;                       // フレーム一杯にバストを表示
+    ctx.drawImage(rec.img, x+s/2-d/2, y+s/2-d/2 - s*0.04, d, d);
+  } else {
+    ctx.fillStyle='#3a2f25'; ctx.fillRect(x,y,s,s);
+    ctx.fillStyle='#e8e2d6'; ctx.font=F(40,700); ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('タル', x+s/2, y+s/2);
+  }
+  ctx.restore();
+  ctx.lineWidth=4; ctx.strokeStyle='rgba(201,162,74,.85)'; roundRect(x,y,s,s,14); ctx.stroke();
+  ctx.lineWidth=1.5; ctx.strokeStyle='rgba(245,236,220,.22)'; roundRect(x+6,y+6,s-12,s-12,10); ctx.stroke();
+}
+function drawDialogBox(){
+  if(!dlg) return;
+  const line = dlg.lines[dlg.i];
+  const bx=50, bw=W-100, boxY=H-470, boxH=400;
+  // 枠：本体グラデ＋RPG風二重枠
+  ctx.save();
+  ctx.shadowColor='rgba(0,0,0,.6)'; ctx.shadowBlur=24; ctx.shadowOffsetY=8;
+  const g=ctx.createLinearGradient(0,boxY,0,boxY+boxH);
+  g.addColorStop(0,'rgba(34,30,50,.97)'); g.addColorStop(1,'rgba(14,12,24,.98)');
+  ctx.fillStyle=g; roundRect(bx,boxY,bw,boxH,22); ctx.fill();
+  ctx.restore();
+  ctx.lineWidth=7; ctx.strokeStyle='rgba(214,176,86,1)'; roundRect(bx,boxY,bw,boxH,22); ctx.stroke();
+  ctx.lineWidth=2; ctx.strokeStyle='rgba(150,124,60,.95)'; roundRect(bx+13,boxY+13,bw-26,boxH-26,14); ctx.stroke();
+
+  // 話者ポートレート（枠内・左）。タル登場は支払い（精算）時のみ＝nameが「タル」のとき。
+  // オープニングは「???」（声＋壁の絵）で、本人は枠内に出さない。
+  const isTaru = line.name==='タル';
+  let textLeft = bx+50, textW = bw-100;
+  if(isTaru){
+    const pf={ x:bx+28, y:boxY+30, s:boxH-60 };
+    drawPortrait('taru.png', pf.x, pf.y, pf.s);
+    textLeft = pf.x + pf.s + 36;
+    textW = (bx+bw-44) - textLeft;
+  }
+
+  // 名前プレート（枠の上・ポートレート寄り）
+  if(line.name){
+    ctx.font=F(40,700); ctx.textAlign='left'; ctx.textBaseline='middle';
+    const nw=ctx.measureText(line.name).width, plx=bx+30, ply=boxY-30, plw=nw+72, plh=72;
+    const ng=ctx.createLinearGradient(0,ply,0,ply+plh);
+    ng.addColorStop(0,'#caa24a'); ng.addColorStop(1,'#9a7a32');
+    ctx.save(); ctx.shadowColor='rgba(0,0,0,.5)'; ctx.shadowBlur=12; ctx.shadowOffsetY=4;
+    ctx.fillStyle=ng; roundRect(plx,ply,plw,plh,12); ctx.fill(); ctx.restore();
+    ctx.lineWidth=2; ctx.strokeStyle='rgba(245,236,220,.7)'; roundRect(plx,ply,plw,plh,12); ctx.stroke();
+    shadowOn(6,2); ctx.fillStyle='#1a140a'; ctx.fillText(line.name, plx+36, ply+plh/2+2); shadowOff();
+  }
+
+  // 本文（タイプライタ＋影）
+  const shown = line.text.slice(0, Math.floor(dlg.chars));
+  shadowOn(8,3); ctx.fillStyle='#f3ecdc'; ctx.font=F(46,700);
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  wrapText(shown, textLeft, boxY+118, textW, 68); shadowOff();
+
+  // 続けるヒント（点滅）
+  if(dlg.chars >= line.text.length){
+    const bl=0.35+0.4*Math.sin(performance.now()/300);
+    ctx.fillStyle=`rgba(201,162,74,${bl})`; ctx.font=F(30,700); ctx.textAlign='right';
+    ctx.fillText('▼ タップ', bx+bw-36, boxY+boxH-34);
+  }
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+function wrapText(text, x, y, maxW, lh){
+  let line='', yy=y;
+  for(const ch of text){
+    if(ch==='\n'){ ctx.fillText(line,x,yy); line=''; yy+=lh; continue; }
+    const test=line+ch;
+    if(ctx.measureText(test).width>maxW){ ctx.fillText(line,x,yy); line=ch; yy+=lh; }
+    else line=test;
+  }
+  if(line) ctx.fillText(line,x,yy);
+}
+
+//============================================================
+// 画面下ボタン
+//============================================================
+let buttons = []; // {x,y,w,h,label,on}
+function setButtons(list){ buttons = list; }
+function drawButtons(){
+  for(const b of buttons){
+    ctx.save();
+    ctx.shadowColor='rgba(0,0,0,.55)'; ctx.shadowBlur=18; ctx.shadowOffsetY=6;
+    const g=ctx.createLinearGradient(0,b.y,0,b.y+b.h);
+    g.addColorStop(0,'rgba(46,40,58,.97)'); g.addColorStop(1,'rgba(24,20,32,.97)');
+    ctx.fillStyle=g; roundRect(b.x,b.y,b.w,b.h,16); ctx.fill();
+    ctx.restore();
+    ctx.lineWidth=4; ctx.strokeStyle='rgba(201,162,74,.85)'; roundRect(b.x,b.y,b.w,b.h,16); ctx.stroke();
+    ctx.lineWidth=1.5; ctx.strokeStyle='rgba(245,236,220,.25)'; roundRect(b.x+8,b.y+8,b.w-16,b.h-16,10); ctx.stroke();
+    shadowOn(6,2); ctx.fillStyle='#f3ecdc'; ctx.font=F(44,700);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(b.label, b.x+b.w/2, b.y+b.h/2+2); shadowOff();
+  }
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+function hitButtons(p){
+  for(const b of buttons){
+    if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h){ b.on(); return true; }
+  }
+  return false;
+}
+function centerBtn(y,w,h){ return { x:(W-w)/2, y, w, h }; }
+
+//============================================================
+// フェイズ2：ストーリー導入
+//============================================================
+const STORY2_LINES = [
+  {name:'???', text:'……来てくれたか。'},
+  {name:'???', text:'メンば、捕まえてほしか。'},
+  {name:'???', text:'1匹につき、ちゃんと金は払う。心配せんでよか。'},
+  {name:'???', text:'……手荒にだけは、せんでくれ。'},
+  {name:'???', text:'あいつらは怖がりやけん。'},
+  {name:'???', text:'……大事なもんや。'},
+  {name:'???', text:'……頼めるか。'},
+];
+function enterStory2(){
+  state = STATE.STORY2;
+  startDialog(STORY2_LINES, ()=>{
+    setButtons([
+      {...centerBtn(H-430,440,110), label:'依頼をうける', on:enterPhase25},
+      {...centerBtn(H-300,440,110), label:'ことわる',    on:enterHidden},
+    ]);
+  });
+}
+
+//============================================================
+// フェイズ2.5：メンフェードイン
+//============================================================
+const PHASE25_LINES = [
+  {name:'???', text:'……もうすぐ、夜が来る。'},
+  {name:'???', text:'メンは夜しか出てこん。'},
+  {name:'???', text:'……太陽が怖いんやろな。'},
+];
+// メンが現れたあと、タル（???）がメンの生い立ちを語る
+const PHASE25_STORY = [
+  {name:'???', text:'……メンはな、四国の山奥におった生きもんや。'},
+  {name:'???', text:'人も知らん、静かに暮らしとった。'},
+  {name:'???', text:'それが売られて、この街に流れ着いた。'},
+  {name:'???', text:'ネオンも、人の声も、あいつらには怖いだけや。'},
+  {name:'???', text:'昼は物陰に隠れ、夜だけそっと顔を出す。'},
+  {name:'???', text:'腹を空かせて、帰りたいと泣きながらな。'},
+  {name:'???', text:'……それでも、捕まえてもらわなあかんのや。'},
+  {name:'???', text:'……さあ、行ってくれ。夜は短い。'},
+];
+let nightFade = 0;
+let phase25Stage = 'intro';   // intro → fade → story → leaving
+function enterPhase25(){
+  state = STATE.PHASE25; setButtons([]); nightFade=0; phase25Stage='intro';
+  startDialog(PHASE25_LINES, ()=>{ phase25Stage='fade'; });
+}
+
+//============================================================
+// 隠し演出：ことわる
+//============================================================
+const HIDDEN_LINES1 = [{name:'???', text:'……そうか。'}];
+const HIDDEN_LINES2 = [{name:'???', text:'……残念やったな。'}];
+let hiddenMen = []; let hiddenPhase = 0; let hiddenT = 0;
+function enterHidden(){
+  state = STATE.HIDDEN; setButtons([]); hiddenMen=[]; hiddenPhase=0; hiddenT=0;
+  startDialog(HIDDEN_LINES1, ()=>{ hiddenPhase=1; hiddenT=0; });
+}
+function spawnHiddenMan(){
+  // 画面全域へ広がり、巨大化しながら手前に迫る
+  hiddenMen.push({
+    x: W/2+(Math.random()-.5)*160, y: H*0.5+(Math.random()-.5)*160,
+    tx: -100+Math.random()*(W+200), ty: -100+Math.random()*(H+200),
+    s: 20, smax: 200+Math.random()*420,
+    ph: Math.random()*6.28, img: Math.random()<.5?'men3.png':'men5.png',
+  });
+}
+function updateHidden(dt){
+  if(hiddenPhase<1) return;
+  hiddenT += dt;
+  if(hiddenPhase===1){
+    if(hiddenMen.length < 80){ for(let k=0;k<4;k++) spawnHiddenMan(); }
+    for(const m of hiddenMen){
+      m.x += (m.tx-m.x)*Math.min(1,dt*2.4);
+      m.y += (m.ty-m.y)*Math.min(1,dt*2.4);
+      m.s += (m.smax-m.s)*Math.min(1,dt*2.8);
+      m.ph += dt*9;
+    }
+    if(hiddenT > 1.7){
+      hiddenPhase=2;
+      startDialog(HIDDEN_LINES2, ()=>{
+        hiddenPhase=3; setButtons([{...centerBtn(H-300,440,116), label:'リトライ', on:enterTitle}]);
+      });
+    }
+  } else {
+    for(const m of hiddenMen){ m.ph += dt*6; }   // 詰めたまま蠢く
+  }
+}
+
+//============================================================
+// フェイズ3：プレイ
+//============================================================
+const PLAYER = { x:W/2, y:H-140 }; // 画面中央下
+let men = [];
+let crows = [], vehicles = [], persons = [];
+let violentTimer = 0;
+
+// メンの叫び（プレイ中にランダムで頭上に表示）
+const MEN_LINES = [
+  'あ゙あ゙あ゙あ゙あ゙',  // あ゙あ゙あ゙…（濁点の絶叫）
+  'おうちかえりたいよお',
+  'わこちゃあああん',
+  'いやあああああ',
+  'おーん',
+];
+let popups = [];    // 「捕獲」などの飛び出し文字
+let sayTimer = 0;   // セリフ抽選タイマー
+function makeMan(type){
+  const m = { type, x:120+Math.random()*(W-240), y:500+Math.random()*(H-1000),
+    vx:0, vy:0, state:'sit', moveT:0, life:0, hidden:false, dead:false, born:0,
+    alpha:1, pop:0, say:null, sayT:0,
+    blinkPhase:'in', blinkT:0.6, pattern:'wander' };
+  if(type==='rare'){ m.life = CONFIG.rareLifetime; m.x=120+Math.random()*(W-240); m.y=500+Math.random()*600; }
+  if(type==='violent'){ m.x = 120+Math.random()*(W-240); m.y = 480; }
+  if(type==='blink'){ m.alpha=0; m.blinkPhase='in'; m.blinkT=0.5+Math.random()*0.5; m.x=140+Math.random()*(W-280); m.y=480+Math.random()*880; }
+  return m;
+}
+function spawnInitial(){
+  men=[]; crows=[]; vehicles=[]; persons=[]; violentTimer=CONFIG.violentEverySec; popups=[]; sayTimer=1;
+  for(let i=0;i<CONFIG.maxMen;i++) men.push(makeMan('normal'));
+  men.push(makeMan('blink')); men.push(makeMan('blink'));   // パッと出るメン
+  for(let i=0;i<3;i++) crows.push(makeCrow());
+  for(let i=0;i<2;i++) persons.push(makePerson());
+  vehicles.push(makeVehicle());
+}
+// 帯域：手前の開けた道路は y≈1344以降。車両・通行人はそこに限定（高低可）。カラスのみ道路より上の空。
+const SKY  = { top: 160, bottom: 1150 };      // カラス（空・ビル帯＝道路より上）
+const ROAD_VEH = { top: 1440, bottom: 1600 }; // 車両（手前の道路）
+const ROAD_PED = { top: 1620, bottom: 1780 }; // 通行人（手前の道路・手前寄り）
+function makeCrow(){ const dir=Math.random()<.5?1:-1;
+  return { x: dir>0?-100:W+100, y: SKY.top+Math.random()*(SKY.bottom-SKY.top), vx:dir*(120+Math.random()*120),
+    vy:0, ph:Math.random()*6.28, img:'crow'+(1+Math.floor(Math.random()*3))+'.png' }; }
+function makeVehicle(){ const dir=Math.random()<.5?1:-1; const taxi=Math.random()<.5;
+  // バス・タクシーは素地が右向き（face=1）
+  return { x:dir>0?-300:W+300, y: ROAD_VEH.top+Math.random()*(ROAD_VEH.bottom-ROAD_VEH.top), vx:dir*(300+Math.random()*160),
+    face:1, w: taxi?260:360, h: taxi?150:200, img: taxi?'taxi.png':'bus.png', ph:taxi?'#d9b500':'#2b6cc4' }; }
+function makePerson(){ const dir=Math.random()<.5?1:-1; const n=1+Math.floor(Math.random()*5);
+  // 素地の向き（実測）：person4・5 が右向き、person1・2・3 が左向き
+  return { x:dir>0?-120:W+120, y: ROAD_PED.top+Math.random()*(ROAD_PED.bottom-ROAD_PED.top), vx:dir*(120+Math.random()*100),
+    face: (n>=4 ? 1 : -1), w:150, h:300, img:'person'+n+'.png', ph:'#6a5a7a' }; }
+
+function enterPlay(){
+  state = STATE.PLAY; setButtons([]); spawnInitial();
+}
+
+function rectHit(px,py, ox,oy,ow,oh){ return px>ox-ow/2&&px<ox+ow/2&&py>oy-oh/2&&py<oy+oh/2; }
+
+function updatePlay(dt){
+  G.time -= dt;
+  if(G.time<0) G.time=0;
+  // 18:00→5:00（11時間=660分）をプレイ時間にマップ
+  G.clock = 18*60 + (1 - G.time/CONFIG.duration)*660;
+  if(G.time<=0){ enterSettle(); return; }   // プレイ後はタル事務所へ直行
+  // メンの移動速度は捕獲数に応じて徐々に増す
+  const caughtTotal = G.caught.normal+G.caught.rare+G.caught.violent;
+  const spd = 1 + Math.min(caughtTotal*0.04, 1.2);   // 最大2.2倍
+
+  // --- 障害物 ---
+  for(const c of crows){ c.x+=c.vx*dt; c.ph+=dt*3; c.y+=Math.sin(c.ph)*1.2;
+    if(c.x< -150||c.x>W+150){ Object.assign(c, makeCrow()); } }
+  for(const v of vehicles){ v.x+=v.vx*dt;
+    if(v.x< -400||v.x>W+400){ Object.assign(v, makeVehicle()); } }
+  if(Math.random()<dt*0.25 && vehicles.length<3) vehicles.push(makeVehicle());
+  for(const pe of persons){ pe.x+=pe.vx*dt;
+    if(pe.x< -200||pe.x>W+200){ Object.assign(pe, makePerson()); } }
+  if(Math.random()<dt*0.3 && persons.length<5) persons.push(makePerson());
+
+  // --- 凶暴メン出現 ---
+  violentTimer -= dt;
+  if(violentTimer<=0){ violentTimer = CONFIG.violentEverySec; men.push(makeMan('violent')); }
+
+  // --- メン更新 ---
+  const frontObstacles = persons.concat(vehicles);
+  for(const m of men){
+    if(m.dead) continue;
+    if(m.pop>0) m.pop=Math.max(0,m.pop-dt*3);
+    if(m.sayT>0){ m.sayT-=dt; if(m.sayT<=0) m.say=null; }
+
+    if(m.type==='blink'){
+      // パッと表れて→少し居て→パっと消えて→移動して再出現
+      m.blinkT-=dt;
+      if(m.blinkPhase==='in'){
+        m.alpha=Math.min(1,m.alpha+dt*7);
+        if(m.blinkT<=0){ m.blinkPhase='out'; m.blinkT=0.35+Math.random()*0.7; }
+      } else {
+        m.alpha=Math.max(0,m.alpha-dt*9);
+        if(m.alpha<=0 && m.blinkT<=0){
+          m.x=140+Math.random()*(W-280); m.y=480+Math.random()*880;
+          m.blinkPhase='in'; m.blinkT=0.5+Math.random()*0.6; m.pop=1;
+        }
+      }
+      m.hidden = m.alpha<0.55;   // 薄いとタップ不可
+      continue;
+    }
+    if(m.type==='violent'){
+      // プレイヤーへ接近（凶暴は控えめに加速）
+      const dx=PLAYER.x-m.x, dy=PLAYER.y-m.y, d=Math.hypot(dx,dy)||1;
+      const sp=300*Math.min(spd,1.6); m.vx=dx/d*sp; m.vy=dy/d*sp;
+      m.x+=m.vx*dt; m.y+=m.vy*dt; m.state='run';
+      if(d<120){ G.injuries++; m.dead=true; } // 到達＝負傷
+      continue;
+    }
+    // 通常/レア：アクションをパターン化（静止／徘徊／ダッシュ／ジグザグ）
+    m.alpha=1;
+    m.moveT-=dt;
+    if(m.moveT<=0){
+      const roll=Math.random();
+      if(roll<0.35){ m.vx=0; m.vy=0; m.state='sit'; m.moveT=0.5+Math.random()*1.0; }                                                            // 静止して震える
+      else if(roll<0.60){ const a=Math.random()*6.28, s=(55+Math.random()*55)*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.state='run'; m.moveT=0.6+Math.random()*1.0; }   // 徘徊
+      else if(roll<0.85){ const a=Math.random()*6.28, s=(190+Math.random()*130)*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.state='run'; m.moveT=0.22+Math.random()*0.3; m.pop=0.6; } // ダッシュ
+      else { const a=Math.random()*6.28, s=(120+Math.random()*80)*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.state='run'; m.moveT=0.14+Math.random()*0.18; }              // ジグザグ
+    }
+    // 障害物接近で急加速・方向転換（臆病）
+    for(const o of frontObstacles){
+      const dx=m.x-o.x, dy=m.y-o.y, d=Math.hypot(dx,dy);
+      if(d<200){ const f=(200-d)/200; m.vx+=dx/(d||1)*420*f*dt*6; m.vy+=dy/(d||1)*420*f*dt*6; m.state='run'; }
+    }
+    if(m.state==='run'){ m.x+=m.vx*dt; m.y+=m.vy*dt; }
+    // 画面端で反射、上部/下部制限
+    if(m.x<90){m.x=90;m.vx*=-1;} if(m.x>W-90){m.x=W-90;m.vx*=-1;}
+    if(m.y<460){m.y=460;m.vy*=-1;} if(m.y>H-360){m.y=H-360;m.vy*=-1;}
+    // レア寿命
+    if(m.type==='rare'){ m.life-=dt; if(m.life<=0){ m.dead=true; G.escaped++; respawnLater(); } }
+    // 障害物背後判定（前段に重なったら隠れる＝タップ不可）
+    m.hidden=false;
+    for(const o of frontObstacles){ if(rectHit(m.x,m.y,o.x,o.y,o.w,o.h)){ m.hidden=true; break; } }
+  }
+  men = men.filter(m=>!m.dead);
+  // 通常メン補充
+  const normals = men.filter(m=>m.type==='normal').length;
+  while(normals + (pendingRespawn) < CONFIG.maxMen && men.length<CONFIG.maxMen){
+    men.push(makeMan(Math.random()<CONFIG.rareSpawnChance?'rare':'normal')); break;
+  }
+  // 明滅メンを2体維持
+  if(men.filter(m=>m.type==='blink').length<2 && Math.random()<dt*0.5) men.push(makeMan('blink'));
+
+  // セリフ抽選：たまにメンが叫ぶ
+  sayTimer-=dt;
+  if(sayTimer<=0){
+    sayTimer=0.8+Math.random()*1.4;
+    const cands=men.filter(m=>!m.dead && !m.hidden && m.type!=='violent');
+    if(cands.length){ const m=cands[Math.floor(Math.random()*cands.length)];
+      m.say=MEN_LINES[Math.floor(Math.random()*MEN_LINES.length)]; m.sayT=1.4+Math.random()*0.8; }
+  }
+  // 飛び出し文字（捕獲）
+  for(const e of popups){ e.t+=dt; e.y+=e.vy*dt; e.vy+=140*dt; }
+  popups = popups.filter(e=>e.t<e.life);
+
+  // --- タップ処理 ---
+  handlePlayTaps();
+}
+let pendingRespawn = 0;
+function respawnLater(){ pendingRespawn++; setTimeout(()=>{ if(state===STATE.PLAY){
+  men.push(makeMan(Math.random()<CONFIG.rareSpawnChance?'rare':'normal')); } pendingRespawn=Math.max(0,pendingRespawn-1); }, 700+Math.random()*900); }
+
+function handlePlayTaps(){
+  while(taps.length){
+    const p = taps.shift();
+    // 近い順に当たり判定（隠れていない個体）
+    let best=null, bestD=1e9;
+    for(const m of men){
+      if(m.dead||m.hidden) continue;
+      const r = m.type==='violent'?135:125;
+      const d=Math.hypot(p.x-m.x,p.y-m.y);
+      if(d<r && d<bestD){ bestD=d; best=m; }
+    }
+    if(!best) continue;
+    if(best.type==='violent'){
+      if(Math.random()<CONFIG.violentCatchChance){ G.caught.violent++; G.money+=CONFIG.reward.violent; best.dead=true; catchPopup(best.x,best.y,'捕獲','#e8c45a'); }
+      else { G.injuries++; best.dead=true; catchPopup(best.x,best.y,'失敗','#e6857a'); } // 失敗＝負傷して逃走
+    } else if(best.type==='rare'){
+      G.caught.rare++; G.money+=CONFIG.reward.rare; best.dead=true; respawnLater(); catchPopup(best.x,best.y,'捕獲','#f3dd92');
+    } else { // 通常・明滅
+      G.caught.normal++; G.money+=CONFIG.reward.normal; best.dead=true; respawnLater(); catchPopup(best.x,best.y,'捕獲','#cde3e0');
+    }
+  }
+}
+function catchPopup(x,y,text,color){ popups.push({x, y:y-40, vy:-140, t:0, life:0.9, text, color}); }
+
+function fmtClock(mins){ mins=Math.floor(mins)%(24*60); const h=Math.floor(mins/60), m=mins%60;
+  return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'); }
+function fmtYen(n){ return n.toLocaleString('ja-JP')+'円'; }
+
+// 空の時間変化（progress 0=18:00 → 1=5:00）。全面オーバーレイ＋上部の空を強めに。
+function skyTint(progress){
+  const keys=[
+    {p:0.00, c:[70,42,38], a:0.26},  // 18時 夕方：くすんだ暖色
+    {p:0.20, c:[26,20,48], a:0.34},  // 20時頃：紫紺
+    {p:0.50, c:[6,6,20],  a:0.46},   // 深夜0時前後：最暗
+    {p:0.78, c:[12,16,40], a:0.38},  // 3〜4時
+    {p:1.00, c:[48,58,92], a:0.26},  // 5時 夜明け前：明るい青
+  ];
+  let a=keys[0], b=keys[keys.length-1];
+  for(let i=0;i<keys.length-1;i++){ if(progress>=keys[i].p && progress<=keys[i+1].p){ a=keys[i]; b=keys[i+1]; break; } }
+  const t=(b.p===a.p)?0:(progress-a.p)/(b.p-a.p), L=(x,y)=>x+(y-x)*t;
+  const r=Math.round(L(a.c[0],b.c[0])), g=Math.round(L(a.c[1],b.c[1])), bl=Math.round(L(a.c[2],b.c[2])), al=L(a.a,b.a);
+  ctx.fillStyle=`rgba(${r},${g},${bl},${al})`; ctx.fillRect(0,0,W,H);
+  const gg=ctx.createLinearGradient(0,0,0,H*0.42);
+  gg.addColorStop(0,`rgba(${r},${g},${bl},${Math.min(0.92,al+0.34)})`); gg.addColorStop(1,`rgba(${r},${g},${bl},0)`);
+  ctx.fillStyle=gg; ctx.fillRect(0,0,W,H*0.42);
+}
+
+// メンのセリフ吹き出し
+function drawMenSay(x, y, text){
+  ctx.save();
+  ctx.font=F(34,700); ctx.textAlign='center'; ctx.textBaseline='middle';
+  const w=Math.min(W-40, ctx.measureText(text).width+40), h=58;
+  x=Math.max(w/2+10, Math.min(W-w/2-10, x));
+  ctx.shadowColor='rgba(0,0,0,.45)'; ctx.shadowBlur=10; ctx.shadowOffsetY=3;
+  ctx.fillStyle='rgba(250,248,240,.94)'; roundRect(x-w/2,y-h/2,w,h,16); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(x-12,y+h/2-2); ctx.lineTo(x+12,y+h/2-2); ctx.lineTo(x,y+h/2+18); ctx.closePath(); ctx.fill();
+  ctx.shadowColor='transparent';
+  ctx.fillStyle='#2a1820'; ctx.fillText(text, x, y+2);
+  ctx.restore();
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+function drawPlay(){
+  drawBG('bg_kabukicho.png', '#14101c');
+  // 空の時間変化（18時→5時）
+  skyTint(1 - G.time/CONFIG.duration);
+  // 後段：カラス
+  for(const c of crows) drawSprite(c.img, c.x, c.y, 110, 80, {ph:'#222', label:'🐦'});
+  // メン（中段・障害物の背後で隠れる）
+  const sayQueue=[];
+  for(const m of men){
+    if(m.dead) continue;
+    let name, ph, label, s=200;
+    if(m.type==='blink'){ name='men3.png'; ph='#a6e0d8'; label='メン'; }
+    else if(m.type==='normal'){ name = m.state==='sit'?'men2.png':'men3.png'; ph='#cde3e0'; label='メン'; }
+    else if(m.type==='rare'){ name='men3.png'; ph='#d8b24a'; label='レア'; }
+    else { name='men5.png'; ph='#c0392b'; label='凶暴'; s=225; }
+    const a = m.type==='blink' ? m.alpha : (m.hidden?0.25:1);
+    if(m.type==='rare' && a>0.4){ // 金色オーラ
+      ctx.save(); ctx.globalAlpha=0.5*a; const g=ctx.createRadialGradient(m.x,m.y,10,m.x,m.y,120);
+      g.addColorStop(0,'rgba(255,220,90,.9)'); g.addColorStop(1,'rgba(255,220,90,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(m.x,m.y,120,0,6.28); ctx.fill(); ctx.restore();
+    }
+    const sc = 1 + (m.pop||0)*0.3;   // 出現・ダッシュ時のポップ
+    drawSprite(name, m.x, m.y, s*sc, s*sc, {ph, label, alpha:a});
+    if(m.say && a>0.5) sayQueue.push({x:m.x, y:m.y - s*0.62, text:m.say});
+  }
+  // 中段：車（進行方向へ顔を向ける。素地向き face と進行方向が違えば反転）
+  for(const v of vehicles) drawSprite(v.img, v.x, v.y, v.w, v.h, {ph:v.ph, label: v.img==='bus.png'?'バス':'タクシー', flip: v.face!==Math.sign(v.vx)});
+  // 前段：通行人（素地向きごとに反転を判定＝後ろ歩き防止）
+  for(const pe of persons) drawSprite(pe.img, pe.x, pe.y, pe.w, pe.h, {ph:pe.ph, label:'通行人', flip: pe.face!==Math.sign(pe.vx)});
+  // メンのセリフ吹き出し（最前面）
+  for(const q of sayQueue) drawMenSay(q.x, Math.max(110,q.y), q.text);
+  // 飛び出し文字（捕獲／失敗）
+  for(const e of popups){
+    const a=Math.max(0,1-e.t/e.life);
+    ctx.save(); ctx.globalAlpha=a; shadowOn(8,2);
+    ctx.font=F(58,700); ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.lineWidth=7; ctx.strokeStyle='rgba(10,8,12,.95)'; ctx.strokeText(e.text, e.x, e.y);
+    ctx.fillStyle=e.color; ctx.fillText(e.text, e.x, e.y); shadowOff(); ctx.restore();
+  }
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  // プレイヤー位置の目印（任意・薄く）
+  ctx.fillStyle='rgba(255,255,255,.06)'; ctx.beginPath(); ctx.arc(PLAYER.x,PLAYER.y,110,0,6.28); ctx.fill();
+  // UI：時刻＋捕獲数（パネル＋太字＋影で背景から分離）
+  ctx.save(); ctx.shadowColor='rgba(0,0,0,.5)'; ctx.shadowBlur=16; ctx.shadowOffsetY=4;
+  ctx.fillStyle='rgba(8,7,14,.55)'; roundRect(44,40,560,210,18); ctx.fill(); ctx.restore();
+  ctx.lineWidth=2; ctx.strokeStyle='rgba(201,162,74,.5)'; roundRect(44,40,560,210,18); ctx.stroke();
+  ctx.textAlign='left'; ctx.textBaseline='top';
+  shadowOn(8,3);
+  ctx.fillStyle='#e8ddc4'; ctx.font=F(64,700); ctx.fillText(fmtClock(G.clock), 72, 60);
+  const caught=G.caught.normal+G.caught.rare+G.caught.violent;
+  ctx.fillStyle='#f6efe0'; ctx.font=F(70,700); ctx.fillText('捕獲　'+caught+'体', 72, 150);
+  shadowOff();
+  // 残り時間バー
+  ctx.fillStyle='rgba(0,0,0,.4)'; roundRect(60,H-46,W-120,20,10); ctx.fill();
+  const tw=(W-120)*(G.time/CONFIG.duration);
+  ctx.fillStyle = G.time<10 ? '#c0392b' : '#c9a24a'; roundRect(60,H-46,Math.max(0,tw),20,10); ctx.fill();
+}
+
+//============================================================
+// フェイズ4：リザルト（作り込み版）
+//   暗転→内訳1行ずつ＋メン放り出し→隅で震える→獲得報酬→
+//   紙幣積み上げ(加速→ドンドンドン)→最終金額→余韻→はるまき→つぎへ
+//============================================================
+let result = null;
+const FLOOR_Y = 1500;            // メンが着地する床
+const HUDDLE = { x: 210, y: 1620 }; // 隅に固まる位置（画面下・余韻テキストと被らない）
+function enterResult(){
+  state = STATE.RESULT;
+  const r = G.caught;
+  const gross = r.normal*CONFIG.reward.normal + r.rare*CONFIG.reward.rare + r.violent*CONFIG.reward.violent;
+  const penalty = G.injuries*CONFIG.injuryCost;
+  const net = gross - penalty;
+  const lines = [
+    {label:'普通のメン', n:r.normal,  amt:r.normal*CONFIG.reward.normal,  sign:'+', kind:'normal'},
+    {label:'レアメン',   n:r.rare,    amt:r.rare*CONFIG.reward.rare,      sign:'+', kind:'rare'},
+    {label:'凶暴メン',   n:r.violent, amt:r.violent*CONFIG.reward.violent,sign:'+', kind:'violent'},
+  ];
+  if(G.injuries>0) lines.push({label:'負傷', n:G.injuries, amt:penalty, sign:'-', kind:'injury'});
+  result = {
+    stage:0, st:0,                 // 現ステージとステージ内経過
+    gross, penalty, net, lines,
+    revealed:0, revealT:0,
+    runners:[],
+    moneyShown:0, finalAmt: Math.max(0, net),
+    billf:0, billTarget: net>0 ? Math.max(1, Math.min(40, Math.round(net/1000))) : 0,
+    billSpeed:2, slam:false, slamT:0, shake:0,
+    poem:0, haru:-260, haruPhase:0, haruWait:0,
+  };
+  setButtons([]);
+}
+function throwMen(kind, count){
+  const n = Math.min(count, kind==='violent'?6:kind==='rare'?8:12);
+  for(let i=0;i<n;i++){
+    result.runners.push({
+      kind, x: 200+Math.random()*(W-400), y: 250+Math.random()*200,
+      vx:(Math.random()-.5)*600, vy: -200-Math.random()*200,
+      s: kind==='violent'?170:140, baseS: kind==='violent'?170:140,
+      shiver: Math.random()*6.28, onFloor:false, run:(Math.random()-.5)*220,
+    });
+  }
+}
+function adv(){ result.stage++; result.st=0; }
+function updateResult(dt){
+  const R = result; R.st += dt;
+  if(R.shake>0) R.shake = Math.max(0, R.shake - dt*60);
+
+  // メン物理（投げ出し→着地→うろつき／後半は隅で震える）
+  const gather = R.stage>=1;
+  for(const m of R.runners){
+    if(!gather){
+      m.vy += 1400*dt;                       // 重力
+      m.x += m.vx*dt; m.y += m.vy*dt;
+      if(m.y > FLOOR_Y){ m.y=FLOOR_Y; m.vy*=-0.45; m.vx*=0.7; if(Math.abs(m.vy)<80){ m.onFloor=true; } }
+      if(m.x<80){m.x=80;m.vx*=-0.6;} if(m.x>W-80){m.x=W-80;m.vx*=-0.6;}
+      if(m.onFloor){ m.x += m.run*dt; if(m.x<120||m.x>W-120) m.run*=-1; }
+    } else {
+      // 隅へ寄せて震える（凶暴も小さく）
+      const tx = HUDDLE.x + (m._ox||(m._ox=(Math.random()-.5)*260));
+      const ty = HUDDLE.y + (m._oy||(m._oy=(Math.random()-.5)*150));
+      m.x += (tx-m.x)*Math.min(1,dt*3); m.y += (ty-m.y)*Math.min(1,dt*3);
+      m.shiver += dt*22;
+      m.s += (Math.max(70, m.baseS*0.55) - m.s)*Math.min(1,dt*2);
+    }
+  }
+
+  switch(R.stage){
+    case 0: { // 内訳を1行ずつ＋メン放り出し
+      R.revealT += dt;
+      if(R.revealed < R.lines.length && R.revealT > 0.9){
+        R.revealT = 0;
+        const ln = R.lines[R.revealed];
+        if(ln.kind!=='injury' && ln.n>0) throwMen(ln.kind, ln.n);
+        R.shake = 8;
+        R.revealed++;
+      }
+      if(R.revealed >= R.lines.length && R.revealT > 1.2) adv();
+      break; }
+    case 1: { if(R.st > 2.4) adv(); break; }      // 隅で震える
+    case 2: { R.poem = Math.min(1, R.poem + dt*0.5); if(R.st > 3.0) adv(); break; } // 余韻
+    case 3: { // はるまき登場→受け取り→去る
+      if(R.haruPhase===0){ R.haru += dt*420; if(R.haru >= 760){ R.haru=760; R.haruPhase=1; } }
+      else if(R.haruPhase===1){ R.haruWait += dt; if(R.haruWait>1.3) R.haruPhase=2; }
+      else { R.haru -= dt*420; if(R.haru < -300) adv(); }
+      break; }
+    case 4: { if(buttons.length===0) setButtons([{...centerBtn(H-240,420,110), label:'つぎへ', on:enterSettle}]); break; }
+  }
+}
+// Canvas描画の紙幣（素材未制作のためCanvasで札らしく描く）
+function drawBill(cx, cy, w, h, rot){
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(rot);
+  const g=ctx.createLinearGradient(-w/2,-h/2,w/2,h/2);
+  g.addColorStop(0,'#33604a'); g.addColorStop(.5,'#56876c'); g.addColorStop(1,'#2d5440');
+  ctx.fillStyle=g; roundRect(-w/2,-h/2,w,h,6); ctx.fill();
+  ctx.strokeStyle='rgba(12,26,18,.9)'; ctx.lineWidth=2; ctx.stroke();
+  ctx.strokeStyle='rgba(215,238,224,.3)'; ctx.lineWidth=1; roundRect(-w/2+6,-h/2+5,w-12,h-10,4); ctx.stroke();
+  // 彩紋風の細い横線
+  ctx.strokeStyle='rgba(215,238,224,.1)'; ctx.lineWidth=1;
+  for(let i=-3;i<=3;i++){ ctx.beginPath(); ctx.moveTo(-w/2+10,i*5); ctx.lineTo(w/2-10,i*5); ctx.stroke(); }
+  // 肖像楕円
+  ctx.fillStyle='rgba(215,238,224,.16)'; ctx.beginPath(); ctx.ellipse(w/2-h*0.62,0,h*0.24,h*0.32,0,0,6.28); ctx.fill();
+  ctx.strokeStyle='rgba(215,238,224,.28)'; ctx.lineWidth=1; ctx.stroke();
+  // 小さな額面
+  ctx.fillStyle='rgba(225,242,232,.55)'; ctx.textAlign='left'; ctx.textBaseline='top';
+  ctx.font=`${Math.floor(h*0.2)}px "Noto Serif JP", serif`; ctx.fillText('壱万円', -w/2+12, -h/2+7);
+  ctx.restore();
+}
+// 金額を上品に（記号＼／は使わず、金線＋菱形で装飾）
+function drawAmount(cx, cy, amountText){
+  ctx.save();
+  ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.font=F(98,700);
+  const nw=ctx.measureText(amountText).width, half=nw/2;
+  // 数字（金グラデ＋発光）
+  ctx.save(); ctx.shadowColor='rgba(201,162,74,.55)'; ctx.shadowBlur=26;
+  ctx.lineWidth=8; ctx.strokeStyle='rgba(64,46,14,.95)'; ctx.strokeText(amountText, cx, cy);
+  const gg=ctx.createLinearGradient(cx,cy-50,cx,cy+50);
+  gg.addColorStop(0,'#f3dd92'); gg.addColorStop(.5,'#e8c45a'); gg.addColorStop(1,'#b88a2e');
+  ctx.fillStyle=gg; ctx.fillText(amountText, cx, cy); ctx.restore();
+  // 左右の装飾（細い金線＋菱形）
+  ctx.strokeStyle='rgba(201,162,74,.85)'; ctx.fillStyle='rgba(201,162,74,.85)'; ctx.lineWidth=3;
+  for(const s of [-1,1]){
+    const x0=cx+s*(half+34), x1=cx+s*(half+150);
+    ctx.beginPath(); ctx.moveTo(x0,cy); ctx.lineTo(x1,cy); ctx.stroke();
+    const dx=x0+s*16; ctx.beginPath();   // 菱形
+    ctx.moveTo(dx,cy-12); ctx.lineTo(dx+12,cy); ctx.lineTo(dx,cy+12); ctx.lineTo(dx-12,cy); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+function drawResult(){
+  const R = result;
+  ctx.fillStyle='#07060a'; ctx.fillRect(0,0,W,H);
+  ctx.save();
+  if(R.shake>0) ctx.translate((Math.random()-.5)*R.shake, (Math.random()-.5)*R.shake);
+
+  // 放り出された／震えるメン
+  for(const m of R.runners){
+    if(m.kind==='rare'){
+      ctx.save(); ctx.globalAlpha=.5; const gg=ctx.createRadialGradient(m.x,m.y,8,m.x,m.y,m.s*0.8);
+      gg.addColorStop(0,'rgba(255,220,90,.9)'); gg.addColorStop(1,'rgba(255,220,90,0)');
+      ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(m.x,m.y,m.s*0.8,0,6.28); ctx.fill(); ctx.restore();
+    }
+    const name = m.kind==='violent'?'men5.png':(m.kind==='rare'?'men3.png':(m.onFloor?'men2.png':'men3.png'));
+    const sx = result.stage>=1 ? Math.sin(m.shiver)*3 : 0;
+    drawSprite(name, m.x+sx, m.y, m.s, m.s, {ph: m.kind==='violent'?'#c0392b':(m.kind==='rare'?'#d8b24a':'#cde3e0'), label:'メン'});
+  }
+
+  // 内訳（1行ずつ）
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  const x0=120, y0=300, lh=78;
+  shadowOn(8,3);
+  for(let i=0;i<R.revealed;i++){
+    const ln=R.lines[i];
+    if(ln.kind==='injury'){
+      ctx.strokeStyle='rgba(220,210,190,.45)'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(x0,y0+i*lh-44); ctx.lineTo(W-120,y0+i*lh-44); ctx.stroke();
+      ctx.fillStyle='#e6857a';
+    } else ctx.fillStyle='#f0e8d6';
+    ctx.font=F(48,700);
+    ctx.fillText(ln.label, x0, y0+i*lh);
+    ctx.fillText(`×${ln.n}${ln.kind==='injury'?'回':'体'}`, x0+360, y0+i*lh);
+    ctx.textAlign='right';
+    ctx.fillText(`${ln.sign}${ln.amt.toLocaleString()}円`, W-120, y0+i*lh);
+    ctx.textAlign='left';
+  }
+  shadowOff();
+
+  // 余韻テキスト（stage>=2）
+  if(R.stage>=2){
+    shadowOn(10,3); ctx.globalAlpha=R.poem; ctx.fillStyle='#dcd2be';
+    ctx.font=F(44,700); ctx.textAlign='center';
+    ctx.fillText('「メンは今も、どこかで小さく震えている」', W/2, H-430);
+    ctx.globalAlpha=1; shadowOff();
+  }
+
+  // はるまき（stage>=3）
+  if(R.stage>=3){
+    drawSprite('harumaki1.png', R.haru, 1180, 230, 300, {ph:'#7a4bbf', label:'はるまき'});
+  }
+
+  ctx.restore();
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+
+//============================================================
+// フェイズ5：精算
+//============================================================
+const SETTLE = {
+  few:[
+    {name:'タル', text:'……お疲れさん。'},
+    {name:'タル', text:'これが報酬や。ちゃんと約束は守る。'},
+    {name:'タル', text:'……メンも、少なくて済んだ。'},
+  ],
+  many:[
+    {name:'タル', text:'……そうか。'},
+    {name:'タル', text:'……よく、捕まえた。'},
+    {name:'タル', text:'報酬や。……全部、受け取ってくれ。'},
+    {name:'タル', text:'……あいつら、怖かったやろな。'},
+  ],
+  perfect:[
+    {name:'タル', text:'……全部か。'},
+    {name:'タル', text:'……全部、捕まえたんか。'},
+    {name:'タル', text:'……そうか。'},
+    {name:'タル', text:'……頼んだのは、俺や。'},
+    {name:'タル', text:'……ありがとう。'},
+  ],
+  injury:{name:'タル', text:'……負傷したんやろ。治療代、引かせてもらう。恨まんといてくれ。'},
+};
+// 名前明かし用：最初は??? → タルと名乗る
+const REVEAL_LINES = [
+  {name:'???', text:'……戻ったか。'},
+  {name:'???', text:'メンは、捕まえてくれたか。'},
+  {name:'タル', text:'……俺の名は、タル。'},
+  {name:'タル', text:'ずっと、顔は見せられんかった。'},
+];
+let settle = null;
+// 帰っていくメンの叫び
+const HOME_LINES = ['おうちだあああ','かえれるぞおお','やったあああ','うどんたべよお','おーん'];
+// プレイ後はここへ直行。タル登場→名前明かし→明細（純報酬を含む）→確定後メンが家に帰る
+function enterSettle(){
+  state = STATE.SETTLE; setButtons([]);
+  const r = G.caught;
+  const gross = r.normal*CONFIG.reward.normal + r.rare*CONFIG.reward.rare + r.violent*CONFIG.reward.violent;
+  const penalty = G.injuries*CONFIG.injuryCost;
+  const net = gross - penalty;
+  const lines = [
+    {label:'普通のメン', n:r.normal,  amt:r.normal*CONFIG.reward.normal,  sign:'+', kind:'normal'},
+    {label:'レアメン',   n:r.rare,    amt:r.rare*CONFIG.reward.rare,      sign:'+', kind:'rare'},
+    {label:'凶暴メン',   n:r.violent, amt:r.violent*CONFIG.reward.violent,sign:'+', kind:'violent'},
+  ];
+  if(G.injuries>0) lines.push({label:'負傷', n:G.injuries, amt:penalty, sign:'-', kind:'injury'});
+  // 会話：名前明かし → 捕獲数に応じたトーン →（負傷）→ 明細へ
+  const total = r.normal+r.rare+r.violent;
+  let tone;
+  if(G.escaped===0 && G.injuries===0 && total>0) tone = SETTLE.perfect.slice();
+  else if(total < CONFIG.fewThreshold) tone = SETTLE.few.slice();
+  else tone = SETTLE.many.slice();
+  let talk = REVEAL_LINES.concat(tone);
+  if(G.injuries>0) talk.push(SETTLE.injury);
+  talk.push({name:'タル', text:'……これが、報酬の明細や。'});
+  settle = { phase:'talk', t:0, net, lines, total, finalAmt:Math.max(0,net), moneyShown:0,
+    homers:[], homersSpawned:false, doneT:0 };
+  // 話し終えたら明細＋純報酬確定へ（自動進行）
+  startDialog(talk, ()=>{ settle.phase='tally'; settle.t=0; lockInput(0.5); });
+  lockInput(0.7);   // プレイ中の連打が会話を飛ばさないよう一旦ロック
+}
+function spawnHomers(){
+  const S=settle, n=Math.min(S.total,16);
+  for(let i=0;i<n;i++){
+    const dir=Math.random()<.5?1:-1, hop=Math.random()<0.45, by=1100+Math.random()*330;
+    S.homers.push({ x: dir>0? -140-Math.random()*500 : W+140+Math.random()*500,
+      baseY:by, y:by, vx:dir*(240+Math.random()*200), dir, hop, ph:Math.random()*6.28,
+      s:175+Math.random()*55, img: Math.random()<.5?'men3.png':'men2.png',
+      say:HOME_LINES[Math.floor(Math.random()*HOME_LINES.length)], sayT:0.8+Math.random()*1.8 });
+  }
+}
+function updateSettle(dt){
+  if(!settle) return;
+  const S = settle;
+  if(S.phase!=='tally') return;
+  S.t += dt;
+  // 明細を少し見せてから純報酬をカウントアップ
+  if(S.t>0.7) S.moneyShown = Math.min(S.finalAmt, S.moneyShown + Math.max(S.finalAmt*dt*1.2, 700));
+  // 金額確定→捕まえたメンが家に帰り出す
+  if(S.t>0.7 && S.moneyShown>=S.finalAmt && !S.homersSpawned){ S.homersSpawned=true; spawnHomers(); }
+  for(const h of S.homers){
+    h.x += h.vx*dt;
+    if(h.hop){ h.ph += dt*8; h.y = h.baseY - Math.abs(Math.sin(h.ph))*80; } // 飛び跳ね
+    if(h.sayT>0){ h.sayT-=dt; if(h.sayT<=0) h.say=null; }
+  }
+  S.homers = S.homers.filter(h => h.x>-360 && h.x<W+360);
+  // 確定後、少し見せてから「もう一度」
+  if(S.homersSpawned){ S.doneT += dt;
+    if(S.doneT>2.2 && buttons.length===0){
+      setButtons([{...centerBtn(H-280,440,116), label:'もう一度', on:enterTitle}]); lockInput(0.5);
+    }
+  }
+}
+// 家に帰っていくメンたち（明細の下を横切る）
+function drawHomers(){
+  const S=settle; if(!S||!S.homers) return;
+  const says=[];
+  for(const h of S.homers){
+    drawSprite(h.img, h.x, h.y, h.s, h.s, {ph:'#cde3e0', label:'メン'});
+    if(h.say) says.push({x:h.x, y:h.y-h.s*0.55, text:h.say});
+  }
+  for(const q of says) drawMenSay(q.x, Math.max(110,q.y), q.text);
+}
+// 集計（報酬明細）レシート風パネル
+function drawTallyReceipt(){
+  const S = settle;
+  const pw=820, px=(W-pw)/2, py=400, ph=580;
+  ctx.save(); ctx.shadowColor='rgba(0,0,0,.6)'; ctx.shadowBlur=24; ctx.shadowOffsetY=8;
+  const g=ctx.createLinearGradient(0,py,0,py+ph);
+  g.addColorStop(0,'rgba(28,26,22,.97)'); g.addColorStop(1,'rgba(16,14,12,.98)');
+  ctx.fillStyle=g; roundRect(px,py,pw,ph,16); ctx.fill(); ctx.restore();
+  ctx.lineWidth=5; ctx.strokeStyle='rgba(201,162,74,.9)'; roundRect(px,py,pw,ph,16); ctx.stroke();
+  ctx.lineWidth=1.5; ctx.strokeStyle='rgba(150,124,60,.55)'; roundRect(px+12,py+12,pw-24,ph-24,10); ctx.stroke();
+  // ヘッダ
+  shadowOn(6,2); ctx.fillStyle='#e8ddc4'; ctx.textAlign='center'; ctx.textBaseline='alphabetic'; ctx.font=F(50,700);
+  ctx.fillText('報酬明細', W/2, py+88); shadowOff();
+  ctx.strokeStyle='rgba(201,162,74,.5)'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(px+50,py+116); ctx.lineTo(px+pw-50,py+116); ctx.stroke();
+  // 明細行
+  const lx=px+58, rx=px+pw-58; let y=py+194; const lh=78;
+  shadowOn(6,2); ctx.font=F(40,700);
+  for(const ln of S.lines){
+    if(ln.kind==='injury'){
+      ctx.strokeStyle='rgba(220,210,190,.4)'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.moveTo(lx,y-48); ctx.lineTo(rx,y-48); ctx.stroke();
+      ctx.fillStyle='#e6857a';
+    } else ctx.fillStyle='#f0e8d6';
+    ctx.textAlign='left'; ctx.fillText(ln.label, lx, y);
+    ctx.fillText('×'+ln.n+(ln.kind==='injury'?'回':'体'), lx+330, y);
+    ctx.textAlign='right'; ctx.fillText(ln.sign+ln.amt.toLocaleString()+'円', rx, y);
+    y += lh;
+  }
+  shadowOff();
+  // 純報酬（合計）
+  ctx.strokeStyle='rgba(201,162,74,.6)'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(lx,y-26); ctx.lineTo(rx,y-26); ctx.stroke();
+  shadowOn(8,2); ctx.textAlign='left'; ctx.fillStyle='#c9a24a'; ctx.font=F(50,700);
+  ctx.fillText('純報酬', lx, y+38);
+  ctx.textAlign='right'; ctx.fillStyle='#e8c45a'; ctx.font=F(58,700);
+  ctx.fillText(Math.floor(S.moneyShown).toLocaleString()+'円', rx, y+38); shadowOff();  // カウントアップで確定
+  ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+}
+
+//============================================================
+// タイトル / 遷移
+//============================================================
+function enterTitle(){ state=STATE.TITLE; setButtons([]); dlg=null; newGame(); lockInput(0.5); }
+function drawTitle(){
+  const rec = ASSETS['bg_title.png'];
+  if(rec && rec.ok){
+    // 完成タイトル画（逃げメン／PRESS ANY KEY／キャッチ込み）をそのまま表示。文字は重ねない。
+    ctx.drawImage(rec.img, 0, 0, W, H);
+  } else {
+    // フォールバック：画像未読込時のみ描画タイトル
+    drawBG('bg_kabukicho.png', '#14101c');
+    ctx.fillStyle='rgba(6,5,16,.45)'; ctx.fillRect(0,0,W,H); vignette(0.6);
+    ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+    shadowOn(28,6); ctx.font=F(190,700);
+    ctx.lineWidth=8; ctx.strokeStyle='rgba(120,30,30,.9)'; ctx.strokeText('逃げメン', W/2, H*0.37);
+    ctx.fillStyle='#f6efe0'; ctx.fillText('逃げメン', W/2, H*0.37); shadowOff();
+    const a=0.5+0.5*Math.sin(performance.now()/500);
+    shadowOn(8,2); ctx.fillStyle=`rgba(243,236,220,${0.6+a*0.4})`; ctx.font=F(52,700);
+    ctx.textBaseline='middle'; ctx.fillText('タップではじめる', W/2, H*0.70); shadowOff();
+    ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  }
+}
+
+//============================================================
+// メインループ
+//============================================================
+// 入力ロック（連打でリザルト等を飛ばさないため）
+let inputLockT = 0;
+function lockInput(t){ inputLockT = Math.max(inputLockT, t); taps.length = 0; }
+function frame(ts){
+  const dt = Math.min(0.05, (ts - tPrev)/1000 || 0); tPrev = ts;
+  if(inputLockT>0) inputLockT -= dt;
+
+  // 入力ディスパッチ（プレイ以外）：ロック中は破棄／1フレーム1入力／会話送りに小休止
+  if(state!==STATE.PLAY){
+    if(inputLockT>0){
+      taps.length = 0;
+    } else if(taps.length){
+      const p = taps.shift();
+      taps.length = 0;                       // 連打の取りこぼし＝飛ばし防止
+      if(hitButtons(p)){ lockInput(0.35); }  // ボタン押下後は少しロック
+      else if(state===STATE.TITLE){ enterStory2(); }
+      else if(dlg){ dialogTap(); inputLockT = 0.18; }
+    }
+  }
+
+  ctx.clearRect(0,0,W,H);
+  switch(state){
+    case STATE.TITLE: drawTitle(); break;
+    case STATE.STORY2:
+      drawBG('bg_office.png', '#1a1410'); officeLight();
+      drawDialogBox(); break;
+    case STATE.PHASE25:
+      drawBG('bg_office.png', '#1a1410'); officeLight();
+      if(phase25Stage!=='intro') nightFade=Math.min(1,nightFade+dt*0.6);
+      // 夜に染まる
+      ctx.fillStyle=`rgba(4,3,16,${nightFade})`; ctx.fillRect(0,0,W,H);
+      if(phase25Stage!=='intro'){ // 暗闇から大きなメンが現れる
+        const ms = 340*nightFade, my = H*0.60;
+        drawSprite('men2.png', W*0.5, my, ms, ms, {ph:'#cde3e0', label:'メン', alpha:nightFade});
+        if(nightFade>0.55) drawMenSay(W*0.5, my - ms*0.55, 'うどんたべたいなあ');
+      }
+      // 夜が満ちたら、タルがメンの生い立ちを語る → 終わったらプレイへ
+      if(phase25Stage==='fade' && nightFade>=1){
+        phase25Stage='story'; lockInput(0.4);
+        startDialog(PHASE25_STORY, ()=>{ phase25Stage='leaving';
+          setTimeout(()=>{ if(state===STATE.PHASE25) enterPlay(); }, 700); });
+      }
+      drawDialogBox(); break;
+    case STATE.HIDDEN:
+      drawBG('bg_office.png', '#1a1410');
+      if(hiddenPhase<1){ officeLight(); }
+      updateHidden(dt);
+      if(hiddenPhase>=1){ ctx.fillStyle='rgba(3,0,8,.55)'; ctx.fillRect(0,0,W,H); } // 赤黒く沈める
+      for(const m of hiddenMen){
+        const pulse = 1 + Math.sin(m.ph)*0.07;
+        drawSprite(m.img, m.x, m.y, m.s*pulse, m.s*pulse, {ph:'#c0392b', label:'メン'});
+      }
+      if(hiddenPhase>=3){
+        ctx.fillStyle='rgba(0,0,0,.45)'; ctx.fillRect(0,0,W,H);
+        shadowOn(20,6); ctx.fillStyle='#c0392b'; ctx.textAlign='center'; ctx.textBaseline='middle';
+        ctx.font=F(140,700); ctx.fillText('GAME OVER', W/2, H*0.42); shadowOff();
+        ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+      }
+      drawDialogBox(); break;
+    case STATE.PLAY: updatePlay(dt); drawPlay(); break;
+    case STATE.RESULT: updateResult(dt); drawResult(); break;
+    case STATE.SETTLE:
+      drawBG('bg_office.png', '#1a1410'); officeLight();
+      updateSettle(dt);
+      if(settle && settle.phase==='tally'){ drawHomers(); drawTallyReceipt(); }  // 明細＋純報酬確定／メンが家に帰る
+      else drawDialogBox();                                                       // 発話（???→タル）
+      break;
+  }
+  updateDialog(dt);
+  drawButtons();
+  drawMuteButton();
+  requestAnimationFrame(frame);
+}
+newGame();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
