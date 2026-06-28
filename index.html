@@ -36,7 +36,7 @@ const CONFIG = {
   violentCatchChance: 0.6,    // 凶暴メン タップ成功率
   rareSpawnChance: 0.10,      // リトライ補充時にレアになる確率
   rareLifetime: 3.5,          // レアメンの表示秒数
-  maxMen: 6,                  // 通常時の画面内メン上限
+  maxMen: 4,                  // 通常時の画面内メン上限（少なめ＝ごちゃつき回避）
   violentEverySec: 9,         // 凶暴メン出現間隔(秒)
   fewThreshold: 8,            // これ未満なら「捕獲数が少ない」精算
 };
@@ -54,7 +54,7 @@ window.addEventListener('resize', resize); resize();
 
 //---------- 素材ローダ（無ければプレースホルダ） ----------
 // 素材バージョン：差し替えたらここを変える。?v= で確実に最新を取得（キャッシュ対策）。
-const AV = '7';
+const AV = '10';
 // name -> {img, ok}
 const ASSETS = {};
 const ASSET_LIST = [
@@ -352,7 +352,10 @@ const PHASE25_STORY = [
   {name:'???', text:'ネオンも、人の声も、あいつらには怖いだけや。'},
   {name:'???', text:'昼は物陰に隠れ、夜だけそっと顔を出す。'},
   {name:'???', text:'腹を空かせて、帰りたいと泣きながらな。'},
-  {name:'???', text:'……それでも、捕まえてもらわなあかんのや。'},
+  {name:'???', text:'……たまに、淡う光る奴がおる。値の張る上玉や、丁寧に捕まえたってくれ。'},
+  {name:'???', text:'逆に、気の荒いのもおる。仲間のメンにまで襲いかかって、数を減らしよる。'},
+  {name:'???', text:'……そいつは暴れまわる前に、早う止めたってくれ。'},
+  {name:'???', text:'……それでも、みんな捕まえてもらわなあかんのや。'},
   {name:'???', text:'……さあ、行ってくれ。夜は短い。'},
 ];
 let nightFade = 0;
@@ -419,23 +422,32 @@ const MEN_LINES = [
   'いやあああああ',
   'おーん',
 ];
+// 通行人のセリフ（メンを見た野次馬）
+const PERSON_LINES = [
+  'なんだあれ', 'マジ可愛いんだけど', 'インスタあげようぜ', '金になるのかな',
+  'え、なにあれ', '撮っとこ', 'こわ…', '逃げてんの？', 'ばえるわ〜',
+];
 let popups = [];    // 「捕獲」などの飛び出し文字
-let sayTimer = 0;   // セリフ抽選タイマー
+let sayTimer = 0;   // メンのセリフ抽選タイマー
+let personSayTimer = 0;
+let hurtFlash = 0, playShake = 0, slashT = 0;   // 負傷演出（赤フラッシュ／画面振動／斬撃）
 function makeMan(type){
   const m = { type, x:120+Math.random()*(W-240), y:500+Math.random()*(H-1000),
     vx:0, vy:0, state:'sit', moveT:0, life:0, hidden:false, dead:false, born:0,
-    alpha:1, pop:0, say:null, sayT:0,
+    alpha:1, pop:0, say:null, sayT:0, killCD:0,
+    fleeing:false, fleeDir:1, vstate:'rampage', atkT:0, hitDone:false,
     blinkPhase:'in', blinkT:0.6, pattern:'wander' };
   if(type==='rare'){ m.life = CONFIG.rareLifetime; m.x=120+Math.random()*(W-240); m.y=500+Math.random()*600; }
-  if(type==='violent'){ m.x = 120+Math.random()*(W-240); m.y = 480; }
+  if(type==='violent'){ m.x = 120+Math.random()*(W-240); m.y = 480; m.life = 9; }
   if(type==='blink'){ m.alpha=0; m.blinkPhase='in'; m.blinkT=0.5+Math.random()*0.5; m.x=140+Math.random()*(W-280); m.y=480+Math.random()*880; }
   return m;
 }
 function spawnInitial(){
-  men=[]; crows=[]; vehicles=[]; persons=[]; violentTimer=CONFIG.violentEverySec; popups=[]; sayTimer=1;
+  men=[]; crows=[]; vehicles=[]; persons=[]; violentTimer=CONFIG.violentEverySec; popups=[]; sayTimer=1; personSayTimer=1.5;
+  hurtFlash=0; playShake=0; slashT=0;
   for(let i=0;i<CONFIG.maxMen;i++) men.push(makeMan('normal'));
-  men.push(makeMan('blink')); men.push(makeMan('blink'));   // パッと出るメン
-  for(let i=0;i<3;i++) crows.push(makeCrow());
+  men.push(makeMan('blink'));                 // パッと出るメン（1体）
+  for(let i=0;i<3;i++) crows.push(makeCrow()); // カラスは脅威なので3羽
   for(let i=0;i<2;i++) persons.push(makePerson());
   vehicles.push(makeVehicle());
 }
@@ -445,7 +457,8 @@ const ROAD_VEH = { top: 1440, bottom: 1600 }; // 車両（手前の道路）
 const ROAD_PED = { top: 1620, bottom: 1780 }; // 通行人（手前の道路・手前寄り）
 function makeCrow(){ const dir=Math.random()<.5?1:-1;
   return { x: dir>0?-100:W+100, y: SKY.top+Math.random()*(SKY.bottom-SKY.top), vx:dir*(120+Math.random()*120),
-    vy:0, ph:Math.random()*6.28, img:'crow'+(1+Math.floor(Math.random()*3))+'.png' }; }
+    vy:0, ph:Math.random()*6.28, img:'crow'+(1+Math.floor(Math.random()*3))+'.png',
+    state:'fly', target:null, huntCD:2.8+Math.random()*3.5, targetY:0 }; }
 function makeVehicle(){ const dir=Math.random()<.5?1:-1; const taxi=Math.random()<.5;
   // バス・タクシーは素地が右向き（face=1）
   return { x:dir>0?-300:W+300, y: ROAD_VEH.top+Math.random()*(ROAD_VEH.bottom-ROAD_VEH.top), vx:dir*(300+Math.random()*160),
@@ -453,7 +466,7 @@ function makeVehicle(){ const dir=Math.random()<.5?1:-1; const taxi=Math.random(
 function makePerson(){ const dir=Math.random()<.5?1:-1; const n=1+Math.floor(Math.random()*5);
   // 素地の向き（実測）：person4・5 が右向き、person1・2・3 が左向き
   return { x:dir>0?-120:W+120, y: ROAD_PED.top+Math.random()*(ROAD_PED.bottom-ROAD_PED.top), vx:dir*(120+Math.random()*100),
-    face: (n>=4 ? 1 : -1), w:150, h:300, img:'person'+n+'.png', ph:'#6a5a7a' }; }
+    face: (n>=4 ? 1 : -1), w:150, h:300, img:'person'+n+'.png', ph:'#6a5a7a', say:null, sayT:0 }; }
 
 function enterPlay(){
   state = STATE.PLAY; setButtons([]); spawnInitial();
@@ -472,21 +485,56 @@ function updatePlay(dt){
   const spd = 1 + Math.min(caughtTotal*0.04, 1.2);   // 最大2.2倍
 
   // --- 障害物 ---
-  for(const c of crows){ c.x+=c.vx*dt; c.ph+=dt*3; c.y+=Math.sin(c.ph)*1.2;
-    if(c.x< -150||c.x>W+150){ Object.assign(c, makeCrow()); } }
+  // メンの被襲フラグを毎フレームリセット（カラスが狙っている個体だけ立つ）
+  for(const m of men) m.alarm=false;
+  // カラス：空を飛ぶ → メンを狙って急降下（さらう）→ 上空へ戻る
+  for(const c of crows){
+    if(c.state==='hunt'){
+      const t=c.target;
+      if(!t || t.dead || t.type==='violent' || t.type==='blink'){
+        c.state='climb'; c.target=null; c.targetY=SKY.top+Math.random()*(SKY.bottom-SKY.top);
+      } else {
+        t.alarm=true;
+        const dx=t.x-c.x, dy=t.y-c.y, d=Math.hypot(dx,dy)||1;
+        c.x+=dx/d*480*dt; c.y+=dy/d*480*dt; c.ph+=dt*12;
+        if(d<80){ t.dead=true; G.escaped++; catchPopup(t.x,t.y,'さらわれた','#b9a7ff');
+          c.state='climb'; c.target=null; c.targetY=SKY.top+Math.random()*(SKY.bottom-SKY.top); }
+      }
+    } else if(c.state==='climb'){
+      c.x+=c.vx*0.4*dt; c.y-=420*dt; c.ph+=dt*10;
+      if(c.y<=c.targetY){ c.state='fly'; c.huntCD=2.8+Math.random()*3.5; }
+    } else { // fly
+      c.x+=c.vx*dt; c.ph+=dt*3; c.y+=Math.sin(c.ph)*1.4;
+      if(c.x< -160||c.x>W+160){ Object.assign(c, makeCrow()); continue; }
+      c.huntCD-=dt;
+      if(c.huntCD<=0){
+        const prey=men.filter(m=>!m.dead && !m.hidden && !m.fleeing && (m.type==='normal'||m.type==='rare'));
+        if(prey.length){ c.target=prey[Math.floor(Math.random()*prey.length)]; c.state='hunt'; }
+        else c.huntCD=1;
+      }
+    }
+  }
+  // 車両（数を絞る：最大2）
   for(const v of vehicles){ v.x+=v.vx*dt;
     if(v.x< -400||v.x>W+400){ Object.assign(v, makeVehicle()); } }
-  if(Math.random()<dt*0.25 && vehicles.length<3) vehicles.push(makeVehicle());
+  if(Math.random()<dt*0.2 && vehicles.length<2) vehicles.push(makeVehicle());
+  // 通行人（最大3）＋セリフ
   for(const pe of persons){ pe.x+=pe.vx*dt;
-    if(pe.x< -200||pe.x>W+200){ Object.assign(pe, makePerson()); } }
-  if(Math.random()<dt*0.3 && persons.length<5) persons.push(makePerson());
+    if(pe.x< -200||pe.x>W+200){ Object.assign(pe, makePerson()); }
+    if(pe.sayT>0){ pe.sayT-=dt; if(pe.sayT<=0) pe.say=null; } }
+  if(Math.random()<dt*0.25 && persons.length<3) persons.push(makePerson());
+  personSayTimer-=dt;
+  if(personSayTimer<=0){ personSayTimer=1.2+Math.random()*2.2;
+    const cands=persons.filter(p=>p.x>40 && p.x<W-40);
+    if(cands.length){ const p=cands[Math.floor(Math.random()*cands.length)];
+      p.say=PERSON_LINES[Math.floor(Math.random()*PERSON_LINES.length)]; p.sayT=1.8+Math.random()*1.0; } }
 
-  // --- 凶暴メン出現 ---
+  // --- 凶暴メン出現（同時に最大2体）---
   violentTimer -= dt;
-  if(violentTimer<=0){ violentTimer = CONFIG.violentEverySec; men.push(makeMan('violent')); }
+  if(violentTimer<=0){ violentTimer = CONFIG.violentEverySec;
+    if(men.filter(m=>m.type==='violent').length<2) men.push(makeMan('violent')); }
 
   // --- メン更新 ---
-  const frontObstacles = persons.concat(vehicles);
   for(const m of men){
     if(m.dead) continue;
     if(m.pop>0) m.pop=Math.max(0,m.pop-dt*3);
@@ -509,11 +557,47 @@ function updatePlay(dt){
       continue;
     }
     if(m.type==='violent'){
-      // プレイヤーへ接近（凶暴は控えめに加速）
-      const dx=PLAYER.x-m.x, dy=PLAYER.y-m.y, d=Math.hypot(dx,dy)||1;
-      const sp=300*Math.min(spd,1.6); m.vx=dx/d*sp; m.vy=dy/d*sp;
-      m.x+=m.vx*dt; m.y+=m.vy*dt; m.state='run';
-      if(d<120){ G.injuries++; m.dead=true; } // 到達＝負傷
+      if(m.killCD>0) m.killCD-=dt;
+      m.hidden=false;
+      // 寿命が尽きる＝捕まえ損ね → プレイヤーへ襲いかかり負傷させて逃げ出す
+      if(m.vstate==='rampage'){ m.life-=dt; if(m.life<=0){ m.vstate='attack'; m.atkT=0; m.hitDone=false; } }
+      if(m.vstate==='attack'){           // プレイヤーへ突進
+        m.atkT+=dt; m.state='run';
+        const dx=PLAYER.x-m.x, dy=PLAYER.y-m.y, d=Math.hypot(dx,dy)||1;
+        m.x+=dx/d*780*dt; m.y+=dy/d*780*dt;
+        if(!m.hitDone && (d<160 || m.atkT>1.2)){ hurtPlayer(); m.hitDone=true;
+          m.say='しねおらああ'; m.sayT=0.9; m.fleeDir = m.x<PLAYER.x?-1:1; m.vstate='flee'; }
+        continue;
+      }
+      if(m.vstate==='flee'){             // 一撃離脱、画面外へ
+        m.x += m.fleeDir*720*dt; m.y -= 70*dt; m.state='run';
+        if(m.x< -160 || m.x>W+160) m.dead=true;
+        continue;
+      }
+      // rampage：最寄りの仲間を襲う（怯えさせて逃がす）
+      let prey=null, pd=1e9;
+      for(const o of men){ if(o===m||o.dead||o.type==='violent'||o.fleeing) continue;
+        const dd=Math.hypot(o.x-m.x,o.y-m.y); if(dd<pd){ pd=dd; prey=o; } }
+      if(prey){
+        const dx=prey.x-m.x, dy=prey.y-m.y, d=Math.hypot(dx,dy)||1;
+        const sp=260*Math.min(spd,1.7); m.vx=dx/d*sp; m.vy=dy/d*sp;
+        m.x+=m.vx*dt; m.y+=m.vy*dt; m.state='run';
+        if(d<120 && m.killCD<=0){ // 犠牲者は「くわれるうう」と逃げ出す
+          prey.fleeing=true; prey.fleeDir = prey.x>=m.x?1:-1; prey.say='くわれるうう'; prey.sayT=2.0; prey.pop=0.8;
+          m.say='しねおらああ'; m.sayT=1.0; m.killCD=1.8; m.pop=0.9; }
+      } else { // 獲物がいなければ徘徊
+        m.moveT-=dt; if(m.moveT<=0){ const a=Math.random()*6.28, s=180*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.moveT=0.5+Math.random()*0.6; }
+        m.x+=m.vx*dt; m.y+=m.vy*dt; m.state='run';
+      }
+      if(m.x<90){m.x=90;m.vx*=-1;} if(m.x>W-90){m.x=W-90;m.vx*=-1;}
+      if(m.y<460){m.y=460;m.vy*=-1;} if(m.y>H-300){m.y=H-300;m.vy*=-1;}
+      continue;
+    }
+    // 凶暴に襲われて逃走中：怯えて画面外へ走り去る → 消えたら逃走確定
+    if(m.fleeing){
+      m.alpha=1; m.hidden=false; m.state='run';
+      m.x += m.fleeDir*640*dt; m.y += Math.sin(performance.now()/70)*70*dt;
+      if(m.x< -130 || m.x>W+130){ m.dead=true; G.escaped++; }
       continue;
     }
     // 通常/レア：アクションをパターン化（静止／徘徊／ダッシュ／ジグザグ）
@@ -526,20 +610,24 @@ function updatePlay(dt){
       else if(roll<0.85){ const a=Math.random()*6.28, s=(190+Math.random()*130)*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.state='run'; m.moveT=0.22+Math.random()*0.3; m.pop=0.6; } // ダッシュ
       else { const a=Math.random()*6.28, s=(120+Math.random()*80)*spd; m.vx=Math.cos(a)*s; m.vy=Math.sin(a)*s; m.state='run'; m.moveT=0.14+Math.random()*0.18; }              // ジグザグ
     }
-    // 障害物接近で急加速・方向転換（臆病）
-    for(const o of frontObstacles){
+    // 通行人だけ避ける（臆病）。車は避けない＝道路に出て轢かれ得る
+    for(const o of persons){
       const dx=m.x-o.x, dy=m.y-o.y, d=Math.hypot(dx,dy);
-      if(d<200){ const f=(200-d)/200; m.vx+=dx/(d||1)*420*f*dt*6; m.vy+=dy/(d||1)*420*f*dt*6; m.state='run'; }
+      if(d<180){ const f=(180-d)/180; m.vx+=dx/(d||1)*380*f*dt*6; m.vy+=dy/(d||1)*380*f*dt*6; m.state='run'; }
     }
     if(m.state==='run'){ m.x+=m.vx*dt; m.y+=m.vy*dt; }
-    // 画面端で反射、上部/下部制限
+    // 画面端で反射、上部制限／下部は道路まで（道路に出られる）
     if(m.x<90){m.x=90;m.vx*=-1;} if(m.x>W-90){m.x=W-90;m.vx*=-1;}
-    if(m.y<460){m.y=460;m.vy*=-1;} if(m.y>H-360){m.y=H-360;m.vy*=-1;}
+    if(m.y<460){m.y=460;m.vy*=-1;} if(m.y>H-300){m.y=H-300;m.vy*=-1;}
     // レア寿命
     if(m.type==='rare'){ m.life-=dt; if(m.life<=0){ m.dead=true; G.escaped++; respawnLater(); } }
-    // 障害物背後判定（前段に重なったら隠れる＝タップ不可）
+    // 車に轢かれる（道路に出た個体）→「うぎゃあああ」
+    let runOver=false;
+    for(const v of vehicles){ if(rectHit(m.x,m.y,v.x,v.y,v.w,v.h*0.85)){ runOver=true; break; } }
+    if(runOver){ m.dead=true; G.escaped++; catchPopup(m.x,m.y,'うぎゃあああ','#e6857a'); continue; }
+    // 通行人の背後は隠れる（タップ不可）
     m.hidden=false;
-    for(const o of frontObstacles){ if(rectHit(m.x,m.y,o.x,o.y,o.w,o.h)){ m.hidden=true; break; } }
+    for(const o of persons){ if(rectHit(m.x,m.y,o.x,o.y,o.w,o.h)){ m.hidden=true; break; } }
   }
   men = men.filter(m=>!m.dead);
   // 通常メン補充
@@ -554,13 +642,18 @@ function updatePlay(dt){
   sayTimer-=dt;
   if(sayTimer<=0){
     sayTimer=0.8+Math.random()*1.4;
-    const cands=men.filter(m=>!m.dead && !m.hidden && m.type!=='violent');
+    const cands=men.filter(m=>!m.dead && !m.hidden && !m.fleeing && m.type!=='violent');
     if(cands.length){ const m=cands[Math.floor(Math.random()*cands.length)];
-      m.say=MEN_LINES[Math.floor(Math.random()*MEN_LINES.length)]; m.sayT=1.4+Math.random()*0.8; }
+      m.say = (m.type==='rare') ? 'ひかってるよー' : MEN_LINES[Math.floor(Math.random()*MEN_LINES.length)];
+      m.sayT=1.4+Math.random()*0.8; }
   }
   // 飛び出し文字（捕獲）
   for(const e of popups){ e.t+=dt; e.y+=e.vy*dt; e.vy+=140*dt; }
   popups = popups.filter(e=>e.t<e.life);
+  // 負傷演出のタイマー
+  if(hurtFlash>0) hurtFlash-=dt;
+  if(playShake>0) playShake=Math.max(0, playShake-dt*36);
+  if(slashT>0) slashT-=dt;
 
   // --- タップ処理 ---
   handlePlayTaps();
@@ -583,7 +676,7 @@ function handlePlayTaps(){
     if(!best) continue;
     if(best.type==='violent'){
       if(Math.random()<CONFIG.violentCatchChance){ G.caught.violent++; G.money+=CONFIG.reward.violent; best.dead=true; catchPopup(best.x,best.y,'捕獲','#e8c45a'); }
-      else { G.injuries++; best.dead=true; catchPopup(best.x,best.y,'失敗','#e6857a'); } // 失敗＝負傷して逃走
+      else { hurtPlayer(); best.dead=true; catchPopup(best.x,best.y,'失敗','#e6857a'); } // 失敗＝負傷して逃走
     } else if(best.type==='rare'){
       G.caught.rare++; G.money+=CONFIG.reward.rare; best.dead=true; respawnLater(); catchPopup(best.x,best.y,'捕獲','#f3dd92');
     } else { // 通常・明滅
@@ -592,6 +685,9 @@ function handlePlayTaps(){
   }
 }
 function catchPopup(x,y,text,color){ popups.push({x, y:y-40, vy:-140, t:0, life:0.9, text, color}); }
+// 凶暴メンに襲われた＝プレイヤー負傷（赤フラッシュ＋振動＋斬撃＋「負傷！」）
+function hurtPlayer(){ G.injuries++; hurtFlash=0.55; playShake=16; slashT=0.4;
+  catchPopup(PLAYER.x, PLAYER.y-110, '負傷！', '#ff6a6a'); }
 
 function fmtClock(mins){ mins=Math.floor(mins)%(24*60); const h=Math.floor(mins/60), m=mins%60;
   return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'); }
@@ -634,8 +730,9 @@ function drawPlay(){
   drawBG('bg_kabukicho.png', '#14101c');
   // 空の時間変化（18時→5時）
   skyTint(1 - G.time/CONFIG.duration);
-  // 後段：カラス
-  for(const c of crows) drawSprite(c.img, c.x, c.y, 110, 80, {ph:'#222', label:'🐦'});
+  // 負傷時：シーン全体を揺らす（背景は固定）
+  ctx.save();
+  if(playShake>0) ctx.translate((Math.random()-.5)*playShake, (Math.random()-.5)*playShake);
   // メン（中段・障害物の背後で隠れる）
   const sayQueue=[];
   for(const m of men){
@@ -646,20 +743,49 @@ function drawPlay(){
     else if(m.type==='rare'){ name='men3.png'; ph='#d8b24a'; label='レア'; }
     else { name='men5.png'; ph='#c0392b'; label='凶暴'; s=225; }
     const a = m.type==='blink' ? m.alpha : (m.hidden?0.25:1);
-    if(m.type==='rare' && a>0.4){ // 金色オーラ
-      ctx.save(); ctx.globalAlpha=0.5*a; const g=ctx.createRadialGradient(m.x,m.y,10,m.x,m.y,120);
-      g.addColorStop(0,'rgba(255,220,90,.9)'); g.addColorStop(1,'rgba(255,220,90,0)');
-      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(m.x,m.y,120,0,6.28); ctx.fill(); ctx.restore();
+    if(m.type==='rare' && a>0.4){ // 金色オーラ（脈動して強く光る）
+      const pulse=0.5+0.5*Math.sin(performance.now()/200), rad=120+pulse*44;
+      ctx.save(); ctx.globalAlpha=(0.45+0.45*pulse)*a; const g=ctx.createRadialGradient(m.x,m.y,10,m.x,m.y,rad);
+      g.addColorStop(0,'rgba(255,228,120,.95)'); g.addColorStop(1,'rgba(255,220,90,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(m.x,m.y,rad,0,6.28); ctx.fill(); ctx.restore();
+    }
+    if(m.type==='violent' && a>0.4){ // 赤い荒ぶりオーラ
+      const pulse=0.5+0.5*Math.sin(performance.now()/110);
+      ctx.save(); ctx.globalAlpha=(0.3+0.35*pulse)*a; const g=ctx.createRadialGradient(m.x,m.y,10,m.x,m.y,150);
+      g.addColorStop(0,'rgba(220,40,40,.85)'); g.addColorStop(1,'rgba(220,40,40,0)');
+      ctx.fillStyle=g; ctx.beginPath(); ctx.arc(m.x,m.y,150,0,6.28); ctx.fill(); ctx.restore();
+    }
+    if(m.alarm){ // カラスに狙われている警告リング（点滅）
+      ctx.save(); ctx.globalAlpha=0.7; ctx.strokeStyle='#ff5a5a'; ctx.lineWidth=7;
+      ctx.beginPath(); ctx.arc(m.x, m.y, s*0.55 + Math.sin(performance.now()/110)*10, 0, 6.28); ctx.stroke(); ctx.restore();
     }
     const sc = 1 + (m.pop||0)*0.3;   // 出現・ダッシュ時のポップ
-    drawSprite(name, m.x, m.y, s*sc, s*sc, {ph, label, alpha:a});
-    if(m.say && a>0.5) sayQueue.push({x:m.x, y:m.y - s*0.62, text:m.say});
+    let xsh = m.type==='violent' ? Math.sin(performance.now()/55)*5 : 0;  // 凶暴は震える
+    let ysh = 0;
+    if(m.alarm){ xsh += (Math.random()-0.5)*14; ysh = (Math.random()-0.5)*6; }  // 怯えてガタガタ
+    drawSprite(name, m.x+xsh, m.y+ysh, s*sc, s*sc, {ph, label, alpha:a});
+    if(m.alarm){ // 冷や汗（こめかみから流れる雫）
+      ctx.save(); ctx.fillStyle='rgba(150,210,255,.92)';
+      const tt=performance.now()/300;
+      for(const o of [[-0.34,-0.30,0.0],[0.32,-0.20,0.5]]){
+        const bob=(Math.sin((tt+o[2])*6.28)*0.5+0.5)*20;
+        const dx=m.x+o[0]*s, dy=m.y+o[1]*s+bob;
+        ctx.beginPath(); ctx.moveTo(dx,dy-12); ctx.quadraticCurveTo(dx+9,dy+3,dx,dy+10); ctx.quadraticCurveTo(dx-9,dy+3,dx,dy-12); ctx.fill();
+      }
+      ctx.restore();
+    }
+    const sayText = m.alarm ? 'おそわれるううう' : m.say;
+    if(sayText && a>0.5) sayQueue.push({x:m.x, y:m.y - s*0.62, text:sayText});
   }
+  // カラス（メンの前面＝急降下が見える。狩り中は大きく）
+  for(const c of crows){ const big = c.state!=='fly' ? 1.18 : 1;
+    drawSprite(c.img, c.x, c.y, 150*big, 108*big, {ph:'#222', label:'🐦'}); }
   // 中段：車（進行方向へ顔を向ける。素地向き face と進行方向が違えば反転）
   for(const v of vehicles) drawSprite(v.img, v.x, v.y, v.w, v.h, {ph:v.ph, label: v.img==='bus.png'?'バス':'タクシー', flip: v.face!==Math.sign(v.vx)});
-  // 前段：通行人（素地向きごとに反転を判定＝後ろ歩き防止）
-  for(const pe of persons) drawSprite(pe.img, pe.x, pe.y, pe.w, pe.h, {ph:pe.ph, label:'通行人', flip: pe.face!==Math.sign(pe.vx)});
-  // メンのセリフ吹き出し（最前面）
+  // 前段：通行人（素地向きごとに反転を判定＝後ろ歩き防止）＋野次馬セリフ
+  for(const pe of persons){ drawSprite(pe.img, pe.x, pe.y, pe.w, pe.h, {ph:pe.ph, label:'通行人', flip: pe.face!==Math.sign(pe.vx)});
+    if(pe.say) sayQueue.push({x:pe.x, y:pe.y - pe.h*0.55, text:pe.say}); }
+  // セリフ吹き出し（最前面：メン＋通行人）
   for(const q of sayQueue) drawMenSay(q.x, Math.max(110,q.y), q.text);
   // 飛び出し文字（捕獲／失敗）
   for(const e of popups){
@@ -670,6 +796,19 @@ function drawPlay(){
     ctx.fillStyle=e.color; ctx.fillText(e.text, e.x, e.y); shadowOff(); ctx.restore();
   }
   ctx.textAlign='left'; ctx.textBaseline='alphabetic';
+  ctx.restore();   // シーンの揺れ終わり
+  // 負傷：赤フラッシュ（画面外周）
+  if(hurtFlash>0){ const a=Math.min(1,hurtFlash/0.55);
+    const g=ctx.createRadialGradient(W/2,H/2,H*0.22,W/2,H/2,H*0.64);
+    g.addColorStop(0,'rgba(190,0,0,0)'); g.addColorStop(1,`rgba(190,0,0,${0.55*a})`);
+    ctx.save(); ctx.fillStyle=g; ctx.fillRect(0,0,W,H); ctx.restore(); }
+  // 負傷：プレイヤー位置に斬撃
+  if(slashT>0){ const a=Math.max(0,slashT/0.4);
+    ctx.save(); ctx.globalAlpha=a; ctx.strokeStyle='#fff'; ctx.lineWidth=11; ctx.lineCap='round';
+    const px=PLAYER.x, py=PLAYER.y-40;
+    for(let i=0;i<3;i++){ const off=(i-1)*48;
+      ctx.beginPath(); ctx.moveTo(px-95+off,py-95); ctx.lineTo(px+55+off,py+95); ctx.stroke(); }
+    ctx.restore(); }
   // プレイヤー位置の目印（任意・薄く）
   ctx.fillStyle='rgba(255,255,255,.06)'; ctx.beginPath(); ctx.arc(PLAYER.x,PLAYER.y,110,0,6.28); ctx.fill();
   // UI：時刻＋捕獲数（パネル＋太字＋影で背景から分離）
@@ -1075,10 +1214,31 @@ function frame(ts){
       if(phase25Stage!=='intro') nightFade=Math.min(1,nightFade+dt*0.6);
       // 夜に染まる
       ctx.fillStyle=`rgba(4,3,16,${nightFade})`; ctx.fillRect(0,0,W,H);
-      if(phase25Stage!=='intro'){ // 暗闇から大きなメンが現れる
-        const ms = 340*nightFade, my = H*0.60;
-        drawSprite('men2.png', W*0.5, my, ms, ms, {ph:'#cde3e0', label:'メン', alpha:nightFade});
-        if(nightFade>0.55) drawMenSay(W*0.5, my - ms*0.55, 'うどんたべたいなあ');
+      if(phase25Stage!=='intro'){ // 暗闇から3種のメンが現れる
+        const my = H*0.58;
+        // レア（左・光る上玉）
+        const rs = 235*nightFade, rx = W*0.20;
+        { const pulse=0.5+0.5*Math.sin(performance.now()/220);
+          ctx.save(); ctx.globalAlpha=(0.5+0.4*pulse)*nightFade;
+          const g=ctx.createRadialGradient(rx,my,10,rx,my,rs*0.9);
+          g.addColorStop(0,'rgba(255,225,110,.95)'); g.addColorStop(1,'rgba(255,220,90,0)');
+          ctx.fillStyle=g; ctx.beginPath(); ctx.arc(rx,my,rs*0.9,0,6.28); ctx.fill(); ctx.restore(); }
+        drawSprite('men3.png', rx, my, rs, rs, {ph:'#d8b24a', label:'レア', alpha:nightFade});
+        // 凶暴（右・赤く震える荒くれ）
+        const vs = 250*nightFade, vx = W*0.80, vsh=Math.sin(performance.now()/65)*5;
+        { ctx.save(); ctx.globalAlpha=0.35*nightFade;
+          const g=ctx.createRadialGradient(vx,my,10,vx,my,vs*0.9);
+          g.addColorStop(0,'rgba(220,40,40,.85)'); g.addColorStop(1,'rgba(220,40,40,0)');
+          ctx.fillStyle=g; ctx.beginPath(); ctx.arc(vx,my,vs*0.9,0,6.28); ctx.fill(); ctx.restore(); }
+        drawSprite('men5.png', vx+vsh, my, vs, vs, {ph:'#c0392b', label:'凶暴', alpha:nightFade});
+        // 通常（中央・大）
+        const ms = 320*nightFade;
+        drawSprite('men2.png', W*0.5, my+34, ms, ms, {ph:'#cde3e0', label:'メン', alpha:nightFade});
+        if(nightFade>0.6){
+          drawMenSay(rx, my - rs*0.6, 'ひかってるよー');
+          drawMenSay(vx, my - vs*0.6, 'しねおらああ');
+          drawMenSay(W*0.5, my+34 - ms*0.55, 'うどんたべたいなあ');
+        }
       }
       // 夜が満ちたら、タルがメンの生い立ちを語る → 終わったらプレイへ
       if(phase25Stage==='fade' && nightFade>=1){
